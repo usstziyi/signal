@@ -1,4 +1,4 @@
-"""PyQtGraph plot widgets for the microphone monitor."""
+"""PyQtGraph plot widgets for the audio file monitor."""
 
 import numpy as np
 import pyqtgraph as pg
@@ -21,7 +21,7 @@ class MonitorPlots(pg.GraphicsLayoutWidget):
     def __init__(self) -> None:
         super().__init__()
 
-        self.time_plot = self.addPlot(row=0, col=0, title="Microphone waveform")
+        self.time_plot = self.addPlot(row=0, col=0, title="Audio waveform")
         self.time_plot.setLabel("bottom", "time", units="s")
         self.time_plot.setLabel("left", "amplitude")
         self.time_plot.getAxis("left").autoSIPrefix = False
