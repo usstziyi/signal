@@ -290,9 +290,8 @@ class AudioMonitor(QMainWindow):
 
         self.plots.set_time_data(self.time_axis, self.buffer)
 
-        frame = self.latest_fft_frame()
         frequencies, levels_dbfs = spectrum_dbfs(
-            frame,
+            self.buffer,
             self.window_name,
             self.sample_rate,
         )
@@ -302,17 +301,9 @@ class AudioMonitor(QMainWindow):
         self.spectrogram[-1] = levels_dbfs
         self.plots.set_spectrogram(self.spectrogram, self.sample_rate)
 
-        rms = float(np.sqrt(np.mean(frame ** 2)))
+        rms = float(np.sqrt(np.mean(self.buffer ** 2)))
         level = 20.0 * np.log10(max(rms, 10 ** (DB_FLOOR / 20)))
         self.controls.set_level(level)
-
-    def latest_fft_frame(self) -> np.ndarray:
-        if self.buffer_size >= FFT_SIZE:
-            return self.buffer[-FFT_SIZE:].astype(np.float32, copy=True)
-
-        frame = np.zeros(FFT_SIZE, dtype=np.float32)
-        frame[-self.buffer_size :] = self.buffer
-        return frame
 
     def set_window_name(self, window_name: str) -> None:
         self.window_name = window_name

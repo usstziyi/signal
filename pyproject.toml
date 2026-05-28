@@ -9,5 +9,6 @@ dependencies = [
     "pandas>=3.0.3",
     "pyqtgraph>=0.14.0",
     "pyside6>=6.11.1",
+    "scipy>=1.16.0",
     "soundfile>=0.13.0",
 ]

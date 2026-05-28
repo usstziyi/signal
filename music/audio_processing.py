@@ -1,10 +1,18 @@
 import numpy as np
 import soundfile as sf
+from scipy.signal import welch
 
 try:
     from .audio_constants import DB_FLOOR, FFT_SIZE
 except ImportError:
     from audio_constants import DB_FLOOR, FFT_SIZE
+
+
+_WINDOW_MAP = {
+    "Hann": "hann",
+    "Hamming": "hamming",
+    "Rectangular": "boxcar",
+}
 
 
 def load_audio_file(file_path: str) -> tuple[np.ndarray, int, str]:
@@ -39,13 +47,14 @@ def spectrum_dbfs(
     window_name: str,
     sample_rate: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    window = analysis_window(window_name)
-    windowed = frame * window
-    spectrum = np.abs(np.fft.rfft(windowed))
-    coherent_gain = max(float(np.sum(window)) / 2.0, 1.0)
-    amplitude = spectrum / coherent_gain
-    amplitude[0] /= 2.0
-    amplitude[-1] /= 2.0
-    levels_dbfs = 20.0 * np.log10(np.maximum(amplitude, 10 ** (DB_FLOOR / 20)))
-    frequencies = np.fft.rfftfreq(FFT_SIZE, d=1.0 / sample_rate)
+    scipy_window = _WINDOW_MAP.get(window_name, "hann")
+    frequencies, psd = welch(
+        frame,
+        fs=sample_rate,
+        window=scipy_window,
+        nperseg=FFT_SIZE,
+        noverlap=FFT_SIZE // 2,
+        scaling="spectrum",
+    )
+    levels_dbfs = 20.0 * np.log10(np.maximum(psd, 10 ** (DB_FLOOR / 20)))
     return frequencies, levels_dbfs
