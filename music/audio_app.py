@@ -2,6 +2,8 @@ from pathlib import Path
 
 import numpy as np
 from PySide6 import QtCore
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice
+from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSink, QMediaDevices
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QMainWindow, QWidget
 
 try:
@@ -15,7 +17,11 @@ try:
     )
     from .audio_controls import MonitorControlPanel
     from .audio_plots import MonitorPlots
-    from .audio_processing import load_audio_file, spectrum_dbfs
+    from .audio_processing import (
+        float32_to_int16_bytes,
+        load_audio_file,
+        spectrum_dbfs,
+    )
 except ImportError:
     from audio_constants import (
         AUDIO_FILE_FILTER,
@@ -27,7 +33,11 @@ except ImportError:
     )
     from audio_controls import MonitorControlPanel
     from audio_plots import MonitorPlots
-    from audio_processing import load_audio_file, spectrum_dbfs
+    from audio_processing import (
+        float32_to_int16_bytes,
+        load_audio_file,
+        spectrum_dbfs,
+    )
 
 
 class AudioMonitor(QMainWindow):
@@ -39,7 +49,6 @@ class AudioMonitor(QMainWindow):
         self.audio_data = np.empty(0, dtype=np.float32)
         self.sample_rate = 48000
         self.file_duration = 0.0
-        self.play_position = 0
         self.window_name = "Hann"
         self.playing = False
 
@@ -74,6 +83,21 @@ class AudioMonitor(QMainWindow):
         self.timer.start(REFRESH_INTERVAL_MS)
 
         self._seeking = False
+        self._audio_pcm = QByteArray()
+        self._audio_buffer: QBuffer | None = None
+        self._audio_sink: QAudioSink | None = None
+        self._audio_format: QAudioFormat | None = None
+        self._audio_start_sample: int = 0
+        self._output_device = QMediaDevices(self).defaultAudioOutput()
+
+    def _play_position(self) -> int:
+        if self._audio_sink is None:
+            return self._audio_start_sample
+
+        usecs = self._audio_sink.processedUSecs()
+        samples_played = int(usecs * self.sample_rate / 1_000_000)
+        pos = self._audio_start_sample + samples_played
+        return min(pos, len(self.audio_data))
 
     def open_audio_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -91,11 +115,23 @@ class AudioMonitor(QMainWindow):
             self.controls.set_status(f"Failed to load file: {exc}")
             return
 
+        self._release_audio_sink()
+
         self.audio_data = data.astype(np.float32, copy=False)
         self.sample_rate = sample_rate
         self.file_duration = float(len(self.audio_data)) / max(1, sample_rate)
-        self.play_position = 0
+        self._audio_start_sample = 0
         self.playing = False
+
+        self._audio_pcm = QByteArray(float32_to_int16_bytes(self.audio_data))
+        self._audio_buffer = QBuffer(self._audio_pcm, self)
+        self._audio_buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+
+        fmt = QAudioFormat()
+        fmt.setSampleRate(self.sample_rate)
+        fmt.setChannelCount(1)
+        fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+        self._audio_format = fmt
 
         self.configure_buffers(self.sample_rate, reset=True)
         self.controls.set_file_info(name, self.file_duration, self.sample_rate)
@@ -112,20 +148,18 @@ class AudioMonitor(QMainWindow):
 
     def _on_timer_tick(self) -> None:
         if self.playing and self.audio_data.size > 0:
-            chunk = int(self.sample_rate * REFRESH_INTERVAL_MS / 1000)
-            chunk = max(1, chunk)
-            end_pos = self.play_position + chunk
+            current_pos = self._play_position()
+            start = max(0, current_pos - FFT_SIZE)
+            end = min(len(self.audio_data), current_pos)
+            if end > start:
+                chunk = self.audio_data[start:end]
+                self._append_frame(chunk)
 
-            if end_pos >= len(self.audio_data):
-                remaining = min(chunk, len(self.audio_data) - self.play_position)
-                if remaining > 0:
-                    self._append_frame(self.audio_data[self.play_position:])
+            if current_pos >= len(self.audio_data):
                 self.playing = False
+                self._release_audio_sink()
                 self.controls.set_playing(False)
                 self.controls.set_status("Playback finished.")
-            else:
-                self._append_frame(self.audio_data[self.play_position:end_pos])
-                self.play_position = end_pos
 
         self.update_views()
 
@@ -140,22 +174,64 @@ class AudioMonitor(QMainWindow):
             return
 
         if self.playing:
-            self.playing = False
-            self.controls.set_status("Playback paused.")
+            self._pause_audio()
         else:
-            if self.play_position >= len(self.audio_data):
-                self.play_position = 0
-                self.clear_data()
-            self.playing = True
-            self.controls.set_status("Playing...")
+            self._start_audio()
 
         self.controls.set_playing(self.playing)
+
+    def _start_audio(self) -> None:
+        self._release_audio_sink()
+
+        if self._audio_buffer is None or self._audio_format is None:
+            return
+
+        if self._play_position() >= len(self.audio_data):
+            self._audio_start_sample = 0
+            self.clear_data()
+
+        byte_pos = self._audio_start_sample * 2
+        self._audio_buffer.seek(byte_pos)
+
+        self._audio_sink = QAudioSink(self._output_device, self._audio_format, self)
+        self._audio_sink.stateChanged.connect(self._on_audio_state_changed)
+        self._audio_sink.start(self._audio_buffer)
+        self.playing = True
+        self.controls.set_status("Playing...")
+
+    def _pause_audio(self) -> None:
+        if self._audio_sink is not None:
+            self._audio_start_sample = self._play_position()
+            self._audio_sink.suspend()
+        self.playing = False
+        self.controls.set_status("Playback paused.")
+
+    def _release_audio_sink(self) -> None:
+        if self._audio_sink is not None:
+            try:
+                self._audio_sink.stateChanged.disconnect(self._on_audio_state_changed)
+            except (RuntimeError, TypeError):
+                pass
+            self._audio_sink.stop()
+            self._audio_sink.deleteLater()
+            self._audio_sink = None
+
+    def _on_audio_state_changed(self, state: QAudio.State) -> None:
+        if state == QAudio.State.IdleState:
+            self.playing = False
+            self._release_audio_sink()
+            self.controls.set_playing(False)
+            self.controls.set_status("Playback finished.")
+        elif state == QAudio.State.StoppedState:
+            if self._audio_sink is not None:
+                error = self._audio_sink.error()
+                if error != QAudio.Error.NoError:
+                    self.controls.set_status(f"Audio error: {error.name}")
 
     def _on_slider_pressed(self) -> None:
         self._seeking = True
         if self.playing:
-            self.playing = False
-            self.controls.set_playing(False)
+            self._pause_audio()
 
     def _on_slider_released(self) -> None:
         if self.audio_data.size == 0:
@@ -163,15 +239,18 @@ class AudioMonitor(QMainWindow):
             return
 
         fraction = self.controls.position_slider.value() / 1000.0
-        self.play_position = int(fraction * len(self.audio_data))
-        self.play_position = min(self.play_position, len(self.audio_data) - 1)
+        self._audio_start_sample = int(fraction * len(self.audio_data))
+        self._audio_start_sample = min(
+            self._audio_start_sample, len(self.audio_data) - 1
+        )
 
         self.clear_buffer()
-
-        lookback = min(self.buffer_size, self.play_position)
+        lookback = min(self.buffer_size, self._audio_start_sample)
         if lookback > 0:
             self._append_frame(
-                self.audio_data[self.play_position - lookback : self.play_position]
+                self.audio_data[
+                    self._audio_start_sample - lookback : self._audio_start_sample
+                ]
             )
 
         self._seeking = False
@@ -203,8 +282,10 @@ class AudioMonitor(QMainWindow):
         return (samples - (self.buffer_size - 1)) / self.sample_rate
 
     def update_views(self) -> None:
+        current_pos = self._play_position()
+
         if self.audio_data.size > 0 and not self._seeking:
-            fraction = self.play_position / len(self.audio_data)
+            fraction = current_pos / len(self.audio_data)
             self.controls.set_position(fraction)
 
         self.plots.set_time_data(self.time_axis, self.buffer)
@@ -238,7 +319,7 @@ class AudioMonitor(QMainWindow):
 
     def clear_data(self) -> None:
         self.clear_buffer()
-        self.play_position = 0
+        self._audio_start_sample = 0
         self.controls.set_position(0.0)
         self.update_views()
         self.controls.set_status("Cleared.")
@@ -264,3 +345,7 @@ class AudioMonitor(QMainWindow):
             header="sample,time_seconds,value",
             comments="",
         )
+
+    def closeEvent(self, event) -> None:
+        self._release_audio_sink()
+        super().closeEvent(event)

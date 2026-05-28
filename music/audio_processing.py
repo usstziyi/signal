@@ -20,6 +20,12 @@ def load_audio_file(file_path: str) -> tuple[np.ndarray, int, str]:
     return data, sample_rate, name
 
 
+def float32_to_int16_bytes(data: np.ndarray) -> bytes:
+    clamped = np.clip(data, -1.0, 1.0)
+    int16_data = (clamped * 32767.0).astype(np.int16)
+    return int16_data.tobytes()
+
+
 def analysis_window(window_name: str) -> np.ndarray:
     if window_name == "Hann":
         return np.hanning(FFT_SIZE).astype(np.float32)
